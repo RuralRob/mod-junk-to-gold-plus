@@ -5,7 +5,9 @@
 #include "ScriptMgr.h"
 
 #include <algorithm>
+#include <iterator>
 #include <map>
+#include <mutex>
 #include <set>
 #include <vector>
 
@@ -62,31 +64,103 @@ public:
         // Loot callbacks run while the loot pipeline is still resolving this drop. Mutating the
         // inventory here re-enters that machinery and wedges the world thread, so queue the item
         // and convert it on a later player update tick instead.
-        _pendingJunk[player->GetGUID()].items.emplace_back(item->GetGUID(), count);
+        ObjectGuid const playerGuid = player->GetGUID();
+        ObjectGuid const itemGuid = item->GetGUID();
+        std::lock_guard<std::mutex> lock(_pendingJunkMutex);
+        _pendingJunk[playerGuid].items.emplace_back(itemGuid, count);
     }
 
     void OnPlayerUpdate(Player* player, uint32 p_time) override
     {
+        ObjectGuid const playerGuid = player->GetGUID();
+        std::vector<std::pair<ObjectGuid, uint32>> items;
+
         if (IsModuleEnabled())
         {
+            bool shouldSweep = false;
+            {
+                std::lock_guard<std::mutex> lock(_pendingJunkMutex);
+                if (_sweptSessions.insert(playerGuid).second)
+                {
+                    shouldSweep = true;
+                }
+                else
+                {
+                    items = TakePendingBatchLocked(playerGuid, p_time);
+                }
+            }
+
             // One catch-up sweep per session: the loot hook only sees fresh pickups, so on the
             // player's first update tick, queue any junk already sitting in their containers.
-            if (_sweptSessions.insert(player->GetGUID()).second)
+            if (shouldSweep)
             {
-                QueueExistingJunk(player, _pendingJunk[player->GetGUID()].items);
+                std::vector<std::pair<ObjectGuid, uint32>> existingJunk;
+                QueueExistingJunk(player, existingJunk);
+
+                std::lock_guard<std::mutex> lock(_pendingJunkMutex);
+                if (!existingJunk.empty())
+                {
+                    auto& pending = _pendingJunk[playerGuid].items;
+                    pending.insert(
+                        pending.end(),
+                        std::make_move_iterator(existingJunk.begin()),
+                        std::make_move_iterator(existingJunk.end()));
+                }
+
+                items = TakePendingBatchLocked(playerGuid, p_time);
             }
         }
+        else
+        {
+            std::lock_guard<std::mutex> lock(_pendingJunkMutex);
+            items = TakePendingBatchLocked(playerGuid, p_time);
+        }
 
-        auto entry = _pendingJunk.find(player->GetGUID());
+        if (!items.empty())
+        {
+            ConvertPending(player, items);
+        }
+    }
+
+    void OnPlayerLogout(Player* player) override
+    {
+        ObjectGuid const playerGuid = player->GetGUID();
+        std::lock_guard<std::mutex> lock(_pendingJunkMutex);
+        _pendingJunk.erase(playerGuid);
+        _sweptSessions.erase(playerGuid);
+    }
+
+private:
+    struct PendingJunk
+    {
+        std::vector<std::pair<ObjectGuid, uint32>> items;
+        uint32 elapsedMs = 0;
+    };
+
+    // Guards _pendingJunk and _sweptSessions across concurrent map/world threads.
+    std::mutex _pendingJunkMutex;
+
+    // Keyed by player GUID, resolved at use time: a queued entry must survive the loot callback
+    // and any teleport/logout in between without holding a dangling pointer.
+    std::map<ObjectGuid, PendingJunk> _pendingJunk;
+
+    // Characters that already ran their one catch-up sweep this session; erased on logout so
+    // the next login sweeps again.
+    std::set<ObjectGuid> _sweptSessions;
+
+    // Caller must hold _pendingJunkMutex.
+    std::vector<std::pair<ObjectGuid, uint32>> TakePendingBatchLocked(ObjectGuid const& playerGuid, uint32 p_time)
+    {
+        auto entry = _pendingJunk.find(playerGuid);
         if (entry == _pendingJunk.end())
         {
-            return;
+            return {};
         }
 
         entry->second.elapsedMs += p_time;
         if (entry->second.elapsedMs < PROCESS_INTERVAL_MS)
         {
-            return;
+            return {};
         }
 
         // Take at most one batch this cycle; the remainder stays queued (timer reset) and
@@ -112,29 +186,8 @@ public:
             entry->second.elapsedMs = 0;
         }
 
-        ConvertPending(player, items);
+        return items;
     }
-
-    void OnPlayerLogout(Player* player) override
-    {
-        _pendingJunk.erase(player->GetGUID());
-        _sweptSessions.erase(player->GetGUID());
-    }
-
-private:
-    struct PendingJunk
-    {
-        std::vector<std::pair<ObjectGuid, uint32>> items;
-        uint32 elapsedMs = 0;
-    };
-
-    // Keyed by player GUID, resolved at use time: a queued entry must survive the loot callback
-    // and any teleport/logout in between without holding a dangling pointer.
-    std::map<ObjectGuid, PendingJunk> _pendingJunk;
-
-    // Characters that already ran their one catch-up sweep this session; erased on logout so
-    // the next login sweeps again.
-    std::set<ObjectGuid> _sweptSessions;
 
     static bool IsModuleEnabled()
     {
@@ -153,7 +206,7 @@ private:
     static bool IsAllowedForPlayerClass(Player* player, ItemTemplate const* itemTemplate)
     {
         // -1 means usable by all classes in item templates.
-        if (itemTemplate->AllowableClass == -1)
+        if (itemTemplate->AllowableClass == (uint32)(-1))
         {
             return true;
         }
