@@ -238,7 +238,7 @@ private:
             return true;
         }
 
-        return itemTemplate->ItemLevel > equippedTemplate->ItemLevel;
+        return (equippedTemplate->Quality == ITEM_QUALITY_POOR && itemTemplate->ItemLevel > equippedTemplate->ItemLevel);
     }
 
     static bool IsUpgradeForEitherSlot(Player* player, ItemTemplate const* itemTemplate, uint8 slotA, uint8 slotB)
